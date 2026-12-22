@@ -76,7 +76,26 @@ An anomaly is a free hypothesis: expected 404, saw 200 1.2KB JSON → log it, sp
 Never discard an unexpected response because it is not what you were testing. Pivot on anomalies
 before returning to the planned probe. Every hunter ends with >=1 observation logged.
 
-## 12. Output format
+## 12. Behavioural tinkering — vary one axis, watch the output change
+A hypothesis is a claim about expected behaviour; an observation is what actually came back. Between
+them sits tinkering: change ONE property of the request/input and diff the output (status, length,
+timing, headers, body shape, error text). Record every delta as an `observation` with expected vs seen.
+
+Behaviour matrix (run on every interesting surface):
+- B1 method: GET/POST/PUT/PATCH/HEAD/OPTIONS/TRACE; X-HTTP-Method-Override; _method
+- B2 content-type/parser: JSON <-> form <-> multipart <-> XML; missing CT; charset tricks
+- B3 encoding: URL, double-URL, percent, unicode, HTML entity, overlong UTF-8
+- B4 structure: duplicate keys, array vs scalar, null, empty, huge, deep nesting, key case, extra fields
+- B5 headers: X-Forwarded-For, X-Original-URL, X-Rewrite-URL, Host, Referer, Origin
+- B6 concurrency: parallel requests, replay, race (bounded, no floods)
+- B7 timing/ordering: sequential vs pipelined, short sleeps
+- B8 cache/CDN: conditional headers, cache-busting, Vary
+- B9 response handling: Accept, content-type negotiation, Range, compression
+- B10 state: cookie/session tamper, replay before/after a state change, second request same session
+
+A delta is a hypothesis seed, not automatically a bug. Stay bounded; never flood.
+
+## 13. Output format
 FINDING: <one line or NONE>
 PROOF: <paths + key lines>
 WHAT'S STILL OPEN: <next 3 moves for other hunters>
