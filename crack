@@ -1,0 +1,187 @@
+#!/usr/bin/env python3
+"""crack — shared target-knowledge ledger + brainstorm channel for collaborative hunts.
+
+DB: ./crack_ledger.db by default (override with the CRACK_DB env var or --db) (sqlite)
+Tables: surfaces routes flows components decisions claims brainstorm questions
+"""
+import argparse, json, os, sqlite3, sys, time
+
+DB = os.environ.get("CRACK_DB", os.path.join(os.path.dirname(os.path.abspath(__file__)), "crack_ledger.db"))
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS surfaces(id INTEGER PRIMARY KEY, host TEXT, app TEXT, stack TEXT,
+  dimensions TEXT, understanding TEXT, created TEXT);
+CREATE TABLE IF NOT EXISTS routes(id INTEGER PRIMARY KEY, host TEXT, method TEXT, path TEXT,
+  params TEXT, auth TEXT, notes TEXT, created TEXT);
+CREATE TABLE IF NOT EXISTS flows(id INTEGER PRIMARY KEY, host TEXT, source TEXT, transform TEXT,
+  sink TEXT, notes TEXT, created TEXT);
+CREATE TABLE IF NOT EXISTS components(id INTEGER PRIMARY KEY, host TEXT, name TEXT, version TEXT,
+  cve TEXT, exposure TEXT, notes TEXT, created TEXT);
+CREATE TABLE IF NOT EXISTS decisions(id INTEGER PRIMARY KEY, host TEXT, gate TEXT, mechanism TEXT,
+  result TEXT, evidence TEXT, depth INTEGER DEFAULT 0, created TEXT);
+CREATE TABLE IF NOT EXISTS claims(id INTEGER PRIMARY KEY, lead TEXT, host TEXT, claim TEXT,
+  evidence TEXT, critique TEXT, verdict TEXT, depth INTEGER DEFAULT 0, created TEXT);
+CREATE TABLE IF NOT EXISTS brainstorm(id INTEGER PRIMARY KEY, agent TEXT, ts TEXT, type TEXT,
+  content TEXT, refs TEXT);
+CREATE TABLE IF NOT EXISTS questions(id INTEGER PRIMARY KEY, lead TEXT, question TEXT,
+  asked_by TEXT, answered_by TEXT, answer TEXT, ts TEXT);
+CREATE TABLE IF NOT EXISTS hypotheses(id INTEGER PRIMARY KEY, lead TEXT, host TEXT,
+  hypothesis TEXT, weird INTEGER DEFAULT 0, score REAL DEFAULT 0, status TEXT DEFAULT 'open',
+  created TEXT);
+CREATE TABLE IF NOT EXISTS failures(id INTEGER PRIMARY KEY, host TEXT, what TEXT, why TEXT,
+  evidence TEXT, created TEXT);
+CREATE TABLE IF NOT EXISTS observations(id INTEGER PRIMARY KEY, host TEXT, context TEXT,
+  expected TEXT, seen TEXT, surprise TEXT, hypothesis TEXT, created TEXT);
+"""
+
+def db():
+    c = sqlite3.connect(DB); c.row_factory = sqlite3.Row; return c
+
+def now(): return time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime())
+
+def insert(c, table, cols, vals):
+    cur = c.execute("INSERT INTO %s (%s) VALUES (%s)" % (table, ",".join(cols), ",".join("?"*len(cols))), vals)
+    c.commit(); return cur.lastrowid
+
+def show(c, table, limit=200):
+    for r in c.execute("SELECT * FROM %s ORDER BY id DESC LIMIT ?" % table, (limit,)):
+        print(dict(r))
+
+def cmd_init(a):
+    c = db(); c.executescript(SCHEMA); c.commit()
+    print("crack ledger ready:", DB); return 0
+
+def cmd_surface(a):
+    c = db(); dims = ",".join(a.dimensions) if a.dimensions else ""
+    i = insert(c, "surfaces", ["host","app","stack","dimensions","understanding","created"],
+               [a.host, a.app, a.stack, dims, a.understanding or "", now()])
+    print("surface", i, a.host); return 0
+
+def cmd_route(a):
+    c = db(); i = insert(c, "routes", ["host","method","path","params","auth","notes","created"],
+               [a.host, a.method, a.path, ",".join(a.params or []), a.auth, a.notes or "", now()])
+    print("route", i); return 0
+
+def cmd_flow(a):
+    c = db(); i = insert(c, "flows", ["host","source","transform","sink","notes","created"],
+               [a.host, a.source, a.transform, a.sink, a.notes or "", now()])
+    print("flow", i); return 0
+
+def cmd_component(a):
+    c = db(); i = insert(c, "components", ["host","name","version","cve","exposure","notes","created"],
+               [a.host, a.name, a.version, a.cve, a.exposure, a.notes or "", now()])
+    print("component", i); return 0
+
+def cmd_decision(a):
+    c = db(); i = insert(c, "decisions", ["host","gate","mechanism","result","evidence","depth","created"],
+               [a.host, a.gate, a.mechanism, a.result, a.evidence or "", a.depth, now()])
+    print("decision", i); return 0
+
+def cmd_claim(a):
+    c = db(); i = insert(c, "claims", ["lead","host","claim","evidence","depth","created"],
+               [a.lead, a.host, a.claim, a.evidence or "", 0, now()])
+    print("claim", i, "(depth 0 — self-critique it)"); return 0
+
+def cmd_critique(a):
+    c = db(); r = c.execute("SELECT * FROM claims WHERE id=?", (a.id,)).fetchone()
+    if not r: print("no claim", a.id); return 1
+    c.execute("UPDATE claims SET critique=?, verdict=?, depth=? WHERE id=?",
+              (a.critique, a.verdict or "", min(r["depth"]+1, 2), a.id))
+    c.commit(); print("critique applied, depth ->", min(r["depth"]+1, 2)); return 0
+
+def cmd_brainstorm(a):
+    c = db(); i = insert(c, "brainstorm", ["agent","ts","type","content","refs"],
+               [a.agent, now(), a.type, a.content, a.refs or ""]); print("brainstorm", i); return 0
+
+def cmd_ask(a):
+    c = db(); i = insert(c, "questions", ["lead","question","asked_by","ts"],
+               [a.lead, a.question, a.agent or "hunter", now()]); print("question", i); return 0
+
+def cmd_answer(a):
+    c = db(); c.execute("UPDATE questions SET answered_by=?, answer=? WHERE id=?",
+              (a.agent or "hunter", a.answer, a.id)); c.commit(); print("answered", a.id); return 0
+
+def cmd_debate(a):
+    c = db()
+    print("=== open questions ===")
+    for r in c.execute("SELECT * FROM questions WHERE answer IS NULL ORDER BY id"):
+        print(r["lead"], "|", r["question"], "| asked_by", r["asked_by"])
+    print("=== brainstorm (last %d) ===" % a.limit)
+    for r in c.execute("SELECT * FROM brainstorm ORDER BY id DESC LIMIT ?", (a.limit,)):
+        print(r["ts"], r["agent"], r["type"], "|", r["content"][:200])
+    return 0
+
+def cmd_next(a):
+    c = db()
+    print("=== surfaces lacking understanding ===")
+    for r in c.execute("SELECT host, app, stack, dimensions, understanding FROM surfaces "
+                       "WHERE understanding='' OR understanding IS NULL ORDER BY id"):
+        print(dict(r))
+    print("=== weakest hosts (fewest decisions+claims) ===")
+    for r in c.execute("SELECT s.host, (SELECT COUNT(*) FROM decisions d WHERE d.host=s.host) "
+                       "AS dec, (SELECT COUNT(*) FROM claims cl WHERE cl.host=s.host) AS cl "
+                       "FROM surfaces s ORDER BY dec+cl ASC LIMIT ?", (a.limit,)):
+        print(dict(r))
+    return 0
+
+def cmd_dump(a):
+    c = db()
+    for t in ["surfaces","routes","flows","components","decisions","claims","brainstorm","questions","hypotheses","failures","observations"]:
+        rows = c.execute("SELECT * FROM %s" % t).fetchall()
+        print("### %s (%d)" % (t, len(rows)))
+        for r in rows: print(json.dumps(dict(r), default=str))
+    return 0
+
+def cmd_hypo(a):
+    c = db(); i = insert(c, "hypotheses", ["lead","host","hypothesis","weird","score","status","created"],
+               [a.lead, a.host or "", a.hypothesis, 1 if a.weird else 0, a.score or 0, a.status or "open", now()])
+    print("hypothesis", i, "(weird)" if a.weird else ""); return 0
+
+def cmd_fail(a):
+    c = db(); i = insert(c, "failures", ["host","what","why","evidence","created"],
+               [a.host, a.what, a.why, a.evidence or "", now()])
+    print("failure", i); return 0
+
+def cmd_obs(a):
+    c = db(); i = insert(c, "observations", ["host","context","expected","seen","surprise","hypothesis","created"],
+               [a.host, a.context, a.expected, a.seen, a.surprise or "", a.hypothesis or "", now()])
+    print("observation", i); return 0
+
+def cmd_hot(a):
+    c = db()
+    print("=== top open hypotheses (by score) ===")
+    for r in c.execute("SELECT lead,host,hypothesis,weird,score FROM hypotheses WHERE status='open' ORDER BY score DESC LIMIT ?", (a.limit,)):
+        print(dict(r))
+    print("=== recent failures (dead ends) ===")
+    for r in c.execute("SELECT host,what,why FROM failures ORDER BY id DESC LIMIT ?", (a.limit,)):
+        print(dict(r))
+    return 0
+
+def main():
+    p = argparse.ArgumentParser(prog="crack")
+    p.add_argument("--db", default=DB)
+    sub = p.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("init")
+    s = sub.add_parser("surface"); s.add_argument("--host", required=True); s.add_argument("--app", default=""); s.add_argument("--stack", default=""); s.add_argument("--dimensions", nargs="*"); s.add_argument("--understanding")
+    s = sub.add_parser("route"); s.add_argument("--host", required=True); s.add_argument("--method", default="GET"); s.add_argument("--path", required=True); s.add_argument("--params", nargs="*"); s.add_argument("--auth", default=""); s.add_argument("--notes")
+    s = sub.add_parser("flow"); s.add_argument("--host", required=True); s.add_argument("--source", required=True); s.add_argument("--transform", required=True); s.add_argument("--sink", required=True); s.add_argument("--notes")
+    s = sub.add_parser("component"); s.add_argument("--host", required=True); s.add_argument("--name", required=True); s.add_argument("--version", default=""); s.add_argument("--cve", default=""); s.add_argument("--exposure", default=""); s.add_argument("--notes")
+    s = sub.add_parser("decision"); s.add_argument("--host", required=True); s.add_argument("--gate", required=True); s.add_argument("--mechanism", required=True); s.add_argument("--result", required=True); s.add_argument("--evidence"); s.add_argument("--depth", type=int, default=0)
+    s = sub.add_parser("claim"); s.add_argument("--lead", required=True); s.add_argument("--host", required=True); s.add_argument("--claim", required=True); s.add_argument("--evidence")
+    s = sub.add_parser("critique"); s.add_argument("--id", required=True, type=int); s.add_argument("--critique", required=True); s.add_argument("--verdict")
+    s = sub.add_parser("brainstorm"); s.add_argument("--agent", required=True); s.add_argument("--type", required=True); s.add_argument("--content", required=True); s.add_argument("--refs")
+    s = sub.add_parser("ask"); s.add_argument("--lead", required=True); s.add_argument("--question", required=True); s.add_argument("--agent")
+    s = sub.add_parser("answer"); s.add_argument("--id", required=True, type=int); s.add_argument("--answer", required=True); s.add_argument("--agent")
+    s = sub.add_parser("debate"); s.add_argument("--limit", type=int, default=20)
+    s = sub.add_parser("next"); s.add_argument("--limit", type=int, default=20)
+    s = sub.add_parser("hypo"); s.add_argument("--lead", required=True); s.add_argument("--host"); s.add_argument("--hypothesis", required=True); s.add_argument("--weird", action="store_true"); s.add_argument("--score", type=float); s.add_argument("--status")
+    s = sub.add_parser("fail"); s.add_argument("--host", required=True); s.add_argument("--what", required=True); s.add_argument("--why", required=True); s.add_argument("--evidence")
+    s = sub.add_parser("hot"); s.add_argument("--limit", type=int, default=10)
+    s = sub.add_parser("obs"); s.add_argument("--host", required=True); s.add_argument("--context", required=True); s.add_argument("--expected", required=True); s.add_argument("--seen", required=True); s.add_argument("--surprise"); s.add_argument("--hypothesis")
+    sub.add_parser("dump")
+    a = p.parse_args()
+    globals()["cmd_" + a.cmd.replace("-", "_")](a)
+    return 0
+
+if __name__ == "__main__":
+    sys.exit(main())
